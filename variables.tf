@@ -10,6 +10,7 @@ variable "prefix" {
 variable "environment_code" {
   description = "Environment short code: nonprod | qa | prod"
   type        = string
+  default = "nonprod"
 }
 
 resource "random_string" "postfix" {

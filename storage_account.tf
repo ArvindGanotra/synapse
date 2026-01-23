@@ -32,9 +32,6 @@ resource "azurerm_storage_data_lake_gen2_filesystem" "syn_ws_adls" {
   name               = "landing"
   storage_account_id = azurerm_storage_account.syn_st.id
 
-  depends_on = [
-    azurerm_role_assignment.syn_st_role_admin_sbdc
-  ]
 }
 
 # Virtual Network & Firewall configuration
