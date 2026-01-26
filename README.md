@@ -11,7 +11,6 @@ This includes rollout of the following resources:
 - Azure Storage Account with Private Endpoints for `blob` and `dfs`
 - Azure Key Vault with Private Endpoint 
 - Virtual Network
-- Jumphost (Windows) with Bastion for easy access to the VNet
 
 ## Instructions
 

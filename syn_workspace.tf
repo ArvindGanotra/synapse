@@ -34,7 +34,6 @@ resource "azurerm_synapse_workspace" "syn_ws" {
 
 
 resource "azurerm_synapse_firewall_rule" "syn_ws_firewall_allow_my_ip" {
-  count                = var.synapse_public_network_access_enabled && var.allow_public_ip_firewall_rule ? 1 : 0
   name                 = "AllowMyPublicIp"
   synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
   start_ip_address     = chomp(data.http.ip.response_body)
@@ -64,10 +63,14 @@ resource "azurerm_private_dns_zone_virtual_network_link" "syn_ws_zone_dev_link" 
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "syn_ws_zone_sql_link" {
-  name                  = "${random_string.postfix.result}_link_sql"
+  name                  = "${random_string.postfix.result}-link-sql"
   resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
   private_dns_zone_name = azurerm_private_dns_zone.syn_ws_zone_sql.name
   virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+  depends_on = [
+    azurerm_private_dns_zone.syn_ws_zone_sql,
+    azurerm_virtual_network.syn_vnet
+  ]
 }
 
 # Private Endpoint configuration
@@ -161,19 +164,21 @@ resource "null_resource" "azurecli_syn_approve_pe_adf_01" {
 
   provisioner "local-exec" {
 
-    interpreter = ["/bin/bash", "-c"]
+    interpreter = ["PowerShell", "-Command"]
     working_dir = path.module
 
-    # https://github.com/Azure/azure-cli/issues/13573
+
     command = <<EOT
-          synId=$(az storage account show -n $storageAccountName --query "privateEndpointConnections[2].id" -o tsv | tr -d '\r\n')
-          echo "APPROVING |"$synId"|"
-          az storage account private-endpoint-connection approve --id $synId --description "Approved by Terraform"
+          $synId=(az storage account show -n $env:storageAccountName --query "privateEndpointConnections[2].id" -o tsv).Trim()
+          Write-Host "APPROVING |$synId|"
+          if (-not [string]::IsNullOrWhiteSpace($synId)) {
+          az storage account private-endpoint-connection approve -g $env:resourceGroup --id $synId --description "Approved by Terraform"
+          }
       EOT
 
     environment = {
-      storageAccountName = "${azurerm_storage_account.syn_st.name}"
-      resourceGroup      = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
+      storageAccountName = azurerm_storage_account.syn_st.name
+      resourceGroup      = azurerm_resource_group.rg[local.synapse_rg_name].name
     }
   }
 
@@ -183,22 +188,30 @@ resource "null_resource" "azurecli_syn_approve_pe_adf_01" {
 }
 
 resource "null_resource" "azurecli_syn_approve_pe_kv_01" {
-
+ triggers = {
+    # Ensure this runs if the Key Vault is recreated
+    kv_id = azurerm_key_vault.syn_kv.id
+  }
   provisioner "local-exec" {
 
-    interpreter = ["/bin/bash", "-c"]
+    interpreter = ["PowerShell", "-Command"]
     working_dir = path.module
 
-    # https://github.com/Azure/azure-cli/issues/13573
+
     command = <<EOT
-          synId=$(az keyvault show -n $keyVaultName --query "properties.privateEndpointConnections[1].id" -o tsv | tr -d '\r\n')
-          echo "APPROVING |"$synId"|"
+          $synId=(az keyvault show -n $env:KV_NAME --query "properties.privateEndpointConnections[1].id" -o tsv).Trim()
+          Write-Host "APPROVING |$synId|"
+          if (-not [string]::IsNullOrWhiteSpace($synId)) {
           az keyvault private-endpoint-connection approve --id $synId --description "Approved by Terraform"
+          } else {
+              Write-Error "Could not find Private Endpoint Connection ID"
+              exit 1
+          }
       EOT
 
     environment = {
-      keyVaultName  = "${azurerm_key_vault.syn_kv.name}"
-      resourceGroup = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
+      KV_NAME = azurerm_key_vault.syn_kv.name
+      RG_NAME = azurerm_resource_group.rg[local.synapse_rg_name].name
     }
   }
 
@@ -208,17 +221,20 @@ resource "null_resource" "azurecli_syn_approve_pe_kv_01" {
 }
 
 resource "null_resource" "azurecli_syn_add_exception_01" {
-
+  triggers = {
+    workspace_id = azurerm_synapse_workspace.syn_ws.id
+    storage_id   = azurerm_storage_account.syn_st.id
+  }
   provisioner "local-exec" {
 
     # https://docs.microsoft.com/en-us/azure/synapse-analytics/sql/develop-storage-files-storage-access-control?tabs=user-identity
-    command = "az storage account network-rule add --resource-group $resourceGroup --account-name $storageAccountName --tenant-id $tenantId --resource-id $synWorkspaceId"
-
+    command = "az storage account network-rule add --resource-group $env:resourceGroup --account-name $env:storageAccountName --tenant-id $env:tenantId --resource-id $env:synWorkspaceId"
+    interpreter = ["PowerShell", "-Command"] 
     environment = {
-      storageAccountName = "${azurerm_storage_account.syn_st.name}"
-      resourceGroup      = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
-      tenantId           = "${var.aad_login.tenant_id}"
-      synWorkspaceId     = "${azurerm_synapse_workspace.syn_ws.id}"
+      storageAccountName = azurerm_storage_account.syn_st.name
+      resourceGroup      = azurerm_resource_group.rg[local.synapse_rg_name].name
+      tenantId           = var.aad_login.tenant_id
+      synWorkspaceId     = azurerm_synapse_workspace.syn_ws.id
     }
   }
 

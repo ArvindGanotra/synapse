@@ -5,7 +5,7 @@ locals {
     managedBy   = "terraform"
   }
   # Base name used in resource naming; combines your env prefix and a short random suffix
-  basename      = "var.prefix"
+  basename      = var.prefix
   # A variant without hyphens for resources that disallow dashes
   safe_basename = replace(var.prefix, "-", "")
 

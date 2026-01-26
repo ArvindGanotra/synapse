@@ -33,14 +33,6 @@ variable "aad_login" {
   }
 }
 
-variable "jumphost_username" {
-  default = "azureuser"
-}
-
-variable "jumphost_password" {
-  default = "ThisIsNotVerySecure!"
-}
-
 variable "synadmin_username" {
   default = "sqladminuser"
 }

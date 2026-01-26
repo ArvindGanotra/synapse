@@ -1,0 +1,639 @@
+# Key Vault with Private Endpoint
+
+resource "azurerm_key_vault" "syn_kv" {
+  name                = "kv-${local.safe_basename}"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  tenant_id           = data.azurerm_client_config.current.tenant_id
+  sku_name            = "standard"
+
+  network_acls {
+    default_action             = "Deny"
+    ip_rules                   = []
+    virtual_network_subnet_ids = []
+    bypass                     = "None"
+  }
+}
+
+# DNS Zones
+
+resource "azurerm_private_dns_zone" "syn_kv_zone" {
+  name                = "privatelink.vaultcore.azure.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+# Linking of DNS zones to Virtual Network
+
+resource "azurerm_private_dns_zone_virtual_network_link" "syn_kv_zone_link" {
+  name                  = "${random_string.postfix.result}_link_kv"
+  resource_group_name   = azurerm_resource_group.rg[local.synapse_rg_name].name
+  private_dns_zone_name = azurerm_private_dns_zone.syn_kv_zone.name
+  virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+}
+
+# Private Endpoint configuration
+
+resource "azurerm_private_endpoint" "syn_kv_pe" {
+  name                = "pe-${azurerm_key_vault.syn_kv.name}-vault"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-kv-${local.basename}"
+    private_connection_resource_id = azurerm_key_vault.syn_kv.id
+    subresource_names              = ["vault"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-kv"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_kv_zone.id]
+  }
+}
+locals {
+  common_tags = {
+    owner       = "GA-Synapse"
+    portfolio   = "sgss"
+    managedBy   = "terraform"
+  }
+  # Base name used in resource naming; combines your env prefix and a short random suffix
+  basename      = "var.prefix"
+  # A variant without hyphens for resources that disallow dashes
+  safe_basename = replace(var.prefix, "-", "")
+
+  # Single RG model — one resource group per environment
+  synapse_rg_name = try(keys(var.resource_groups)[0], "")
+  key_vault_name = lower("synapsesgss-${var.environment_code}-kv01")
+}
+terraform {
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "= 3.7"
+    }
+  }
+}
+
+provider "azurerm" {
+  features {}
+}
+
+data "azurerm_client_config" "current" {}
+
+data "http" "ip" {
+  url = "https://api.ipify.org"
+}
+# Virtual Network
+
+resource "azurerm_virtual_network" "syn_vnet" {
+  name                = "vnet-${local.safe_basename}"
+  address_space       = ["10.0.0.0/16"]
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+}
+
+# Subnets
+
+resource "azurerm_subnet" "syn_snet_default" {
+  name                                           = "snet-${local.safe_basename}"
+  resource_group_name                            = azurerm_resource_group.rg[local.synapse_rg_name].name
+  virtual_network_name                           = azurerm_virtual_network.syn_vnet.name
+  address_prefixes                               = ["10.0.1.0/24"]
+  service_endpoints                              = []
+ # private_endpoint_network_policies_enabled = true
+}
+
+resource "azurerm_subnet" "syn_snet_bastion" {
+  name                 = "AzureBastionSubnet"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  virtual_network_name = azurerm_virtual_network.syn_vnet.name
+  address_prefixes     = ["10.0.10.0/27"]
+}
+resource "azurerm_resource_group" "rg" {
+  for_each = var.resource_groups
+
+  name     = each.key
+  location = each.value.location
+  tags     = merge(local.common_tags, coalesce(each.value.tags, {}))
+}
+/*
+#Use this code if you are sure there is on tfcars file for every environment
+resource "azurerm_resource_group" "rg" {
+  name     = local.synapse_rg_name
+  location = var.location
+  tags     = local.common_tags
+}
+
+BUT this requires:
+
+local.synapse_rg_name = keys(var.resource_groups)[0]
+And no per-RG tags in tfvars
+And no second RG ever added in the future
+
+It’s cleaner only if the structure is stable long‑term.
+for_each block:
+
+Works for 1 RG
+Works for 10 RGs
+Has no performance penalty
+Avoids refactoring later
+Keeps your design consistent with AVM patterns
+Matches multi‑env DIB customer deployments
+Allows adding logging/KV/PE RGs later if needed
+
+I strongly recommend leaving it as-is.
+*/
+# Storage Account with Private Endpoints for blob and dfs
+
+resource "azurerm_storage_account" "syn_st" {
+  name                     = "stgasynsgss01"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  account_tier             = "Standard"
+  account_replication_type = "LRS"
+  account_kind             = "StorageV2"
+  is_hns_enabled           = "true"
+}
+/*
+resource "azurerm_role_assignment" "syn_st_role_admin_sbdc" {
+  scope                = azurerm_storage_account.syn_st.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+*/
+resource "azurerm_role_assignment" "syn_st_role_si_sbdc" {
+  scope                = azurerm_storage_account.syn_st.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azurerm_synapse_workspace.syn_ws.identity[0].principal_id
+}
+
+resource "azurerm_role_assignment" "syn_st_role_si_c" {
+  scope                = azurerm_storage_account.syn_st.id
+  role_definition_name = "Contributor"
+  principal_id         = azurerm_synapse_workspace.syn_ws.identity[0].principal_id
+}
+
+resource "azurerm_storage_data_lake_gen2_filesystem" "syn_ws_adls" {
+  name               = "landing"
+  storage_account_id = azurerm_storage_account.syn_st.id
+
+}
+
+# Virtual Network & Firewall configuration
+
+resource "azurerm_storage_account_network_rules" "syn_st_firewall_rules" {
+  storage_account_id = azurerm_storage_account.syn_st.id
+
+  default_action             = "Deny"
+  ip_rules                   = [data.http.ip.response_body]
+  virtual_network_subnet_ids = []
+  bypass                     = ["None"]
+
+  # Set network policies after Workspace has been created 
+  # depends_on = [azurerm_synapse_workspace.syn_ws]
+}
+
+# DNS Zones
+
+resource "azurerm_private_dns_zone" "syn_st_zone_blob" {
+  name                = "privatelink.blob.core.windows.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+resource "azurerm_private_dns_zone" "syn_st_zone_dfs" {
+  name                = "privatelink.dfs.core.windows.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+# Linking of DNS zones to Virtual Network
+
+resource "azurerm_private_dns_zone_virtual_network_link" "syn_st_zone_blob_link" {
+  name                  = "${random_string.postfix.result}_link_blob"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  private_dns_zone_name = azurerm_private_dns_zone.syn_st_zone_blob.name
+  virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "syn_st_zone_dfs_link" {
+  name                  = "${random_string.postfix.result}_link_dfs"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  private_dns_zone_name = azurerm_private_dns_zone.syn_st_zone_dfs.name
+  virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+}
+
+# Private Endpoint configuration
+
+resource "azurerm_private_endpoint" "syn_st_pe_blob" {
+  name                = "pe-${azurerm_storage_account.syn_st.name}-blob"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-blob-${local.safe_basename}"
+    private_connection_resource_id = azurerm_storage_account.syn_st.id
+    subresource_names              = ["blob"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-blob"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_st_zone_blob.id]
+  }
+}
+
+resource "azurerm_private_endpoint" "syn_st_pe_dfs" {
+  name                = "pe-${azurerm_storage_account.syn_st.name}-dfs"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-dfs-${local.safe_basename}"
+    private_connection_resource_id = azurerm_storage_account.syn_st.id
+    subresource_names              = ["dfs"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-dfs"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_st_zone_dfs.id]
+  }
+}
+# Synapse pools with feature flags, change variable values to enable those (false by default)
+
+# Sql Pool 
+
+resource "azurerm_synapse_sql_pool" "syn_pool_sql" {
+  name                 = "syndp${random_string.postfix.result}"
+  synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
+  sku_name             = "DW100c"
+  create_mode          = "Default"
+  count                = var.enable_syn_sqlpool ? 1 : 0
+}
+
+# Spark Pool 
+
+resource "azurerm_synapse_spark_pool" "syn_pool_spark" {
+  name                 = "synsp${random_string.postfix.result}"
+  synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
+  node_size_family     = "MemoryOptimized"
+  node_size            = "Small"
+  count                = var.enable_syn_sparkpool ? 1 : 0
+
+  auto_scale {
+    max_node_count = 50
+    min_node_count = 3
+  }
+
+  auto_pause {
+    delay_in_minutes = 15
+  }
+}
+# Azure Synapse Private Link Hub 
+
+resource "azurerm_synapse_private_link_hub" "syn_hub" {
+  name                = "synplh${local.safe_basename}"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+
+}
+
+# DNS Zones
+
+resource "azurerm_private_dns_zone" "syn_hub_zone_web" {
+  name                = "privatelink.azuresynapse.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+# Private Endpoint configuration
+
+resource "azurerm_private_endpoint" "syn_hub_pe_web" {
+  name                = "pe-${azurerm_synapse_private_link_hub.syn_hub.name}-web"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-web-${local.safe_basename}"
+    private_connection_resource_id = azurerm_synapse_private_link_hub.syn_hub.id
+    subresource_names              = ["web"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-syn-web"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_hub_zone_web.id]
+  }
+}
+# Azure Synapse Workspace 
+
+variable "synapse_workspace_name_prefix" {
+  description = "Prefix for the Azure Synapse workspace name."
+  type        = string
+  default     = "syn-analytics-sgss"
+}
+
+resource "azurerm_synapse_workspace" "syn_ws" {
+  name                                 = "${var.synapse_workspace_name_prefix}-${local.safe_basename}"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  storage_data_lake_gen2_filesystem_id = azurerm_storage_data_lake_gen2_filesystem.syn_ws_adls.id
+
+  sql_administrator_login          = var.synadmin_username
+  sql_administrator_login_password = var.synadmin_password
+
+  managed_virtual_network_enabled = true
+  managed_resource_group_name = "${azurerm_resource_group.rg[local.synapse_rg_name].name}-syn-managed"
+
+  aad_admin {
+    login     = var.aad_login.name
+    object_id = var.aad_login.object_id
+    tenant_id = var.aad_login.tenant_id
+  }
+
+  identity {
+    type = "SystemAssigned"
+  }
+}
+
+# Virtual Network & Firewall configuration
+
+
+
+resource "azurerm_synapse_firewall_rule" "syn_ws_firewall_allow_my_ip" {
+  name                 = "AllowMyPublicIp"
+  synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
+  start_ip_address     = chomp(data.http.ip.response_body)
+  end_ip_address       = chomp(data.http.ip.response_body)
+}
+
+
+# DNS Zones
+
+resource "azurerm_private_dns_zone" "syn_ws_zone_dev" {
+  name                = "privatelink.dev.azuresynapse.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+resource "azurerm_private_dns_zone" "syn_ws_zone_sql" {
+  name                = "privatelink.sql.azuresynapse.net"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+}
+
+# Linking of DNS zones to Virtual Network
+
+resource "azurerm_private_dns_zone_virtual_network_link" "syn_ws_zone_dev_link" {
+  name                  = "${random_string.postfix.result}_link_dev"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  private_dns_zone_name = azurerm_private_dns_zone.syn_ws_zone_dev.name
+  virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "syn_ws_zone_sql_link" {
+  name                  = "${random_string.postfix.result}_link_sql"
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  private_dns_zone_name = azurerm_private_dns_zone.syn_ws_zone_sql.name
+  virtual_network_id    = azurerm_virtual_network.syn_vnet.id
+}
+
+# Private Endpoint configuration
+
+resource "azurerm_private_endpoint" "syn_ws_pe_dev" {
+  name                = "pe-${azurerm_synapse_workspace.syn_ws.name}-dev"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-dev-${local.safe_basename}"
+    private_connection_resource_id = azurerm_synapse_workspace.syn_ws.id
+    subresource_names              = ["dev"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-dev"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_ws_zone_dev.id]
+  }
+}
+
+resource "azurerm_private_endpoint" "syn_ws_pe_sql" {
+  name                = "pe-${azurerm_synapse_workspace.syn_ws.name}-sql"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-sql-${local.safe_basename}"
+    private_connection_resource_id = azurerm_synapse_workspace.syn_ws.id
+    subresource_names              = ["sql"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-sql"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_ws_zone_sql.id]
+  }
+}
+
+resource "azurerm_private_endpoint" "syn_ws_pe_sqlondemand" {
+  name                = "pe-${azurerm_synapse_workspace.syn_ws.name}-sqlondemand"
+  location            = azurerm_resource_group.rg[local.synapse_rg_name].location
+  resource_group_name = azurerm_resource_group.rg[local.synapse_rg_name].name
+  subnet_id           = azurerm_subnet.syn_snet_default.id
+
+  private_service_connection {
+    name                           = "psc-sqlondemand-${local.safe_basename}"
+    private_connection_resource_id = azurerm_synapse_workspace.syn_ws.id
+    subresource_names              = ["sqlondemand"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "private-dns-zone-group-sqlondemand"
+    private_dns_zone_ids = [azurerm_private_dns_zone.syn_ws_zone_sql.id]
+  }
+}
+
+# Managed Private Endpoint configuration
+
+resource "azurerm_synapse_managed_private_endpoint" "syn_ws_pe_managed_sa_dfs" {
+  name                 = "pe-dfs-managed-${local.safe_basename}"
+  synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
+  target_resource_id   = azurerm_storage_account.syn_st.id
+  subresource_name     = "dfs"
+
+  depends_on = [
+    azurerm_synapse_firewall_rule.syn_ws_firewall_allow_my_ip,
+    azurerm_private_endpoint.syn_ws_pe_sqlondemand,
+    azurerm_private_endpoint.syn_ws_pe_sql,
+    azurerm_private_endpoint.syn_ws_pe_dev
+  ]
+}
+
+resource "azurerm_synapse_managed_private_endpoint" "syn_ws_pe_managed_kv" {
+  name                 = "pe-kv-managed-${local.safe_basename}"
+  synapse_workspace_id = azurerm_synapse_workspace.syn_ws.id
+  target_resource_id   = azurerm_key_vault.syn_kv.id
+  subresource_name     = "vault"
+
+  depends_on = [azurerm_synapse_firewall_rule.syn_ws_firewall_allow_my_ip]
+}
+
+
+# Once the Synapse Managed Endpoint request has been created, approve it 
+
+resource "null_resource" "azurecli_syn_approve_pe_adf_01" {
+
+  provisioner "local-exec" {
+
+    interpreter = ["/bin/bash", "-c"]
+    working_dir = path.module
+
+    # https://github.com/Azure/azure-cli/issues/13573
+    command = <<EOT
+          synId=$(az storage account show -n $storageAccountName --query "privateEndpointConnections[2].id" -o tsv | tr -d '\r\n')
+          echo "APPROVING |"$synId"|"
+          az storage account private-endpoint-connection approve --id $synId --description "Approved by Terraform"
+      EOT
+
+    environment = {
+      storageAccountName = "${azurerm_storage_account.syn_st.name}"
+      resourceGroup      = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
+    }
+  }
+
+  depends_on = [
+    time_sleep.wait_50_seconds
+  ]
+}
+
+resource "null_resource" "azurecli_syn_approve_pe_kv_01" {
+
+  provisioner "local-exec" {
+
+    interpreter = ["/bin/bash", "-c"]
+    working_dir = path.module
+
+    # https://github.com/Azure/azure-cli/issues/13573
+    command = <<EOT
+          synId=$(az keyvault show -n $keyVaultName --query "properties.privateEndpointConnections[1].id" -o tsv | tr -d '\r\n')
+          echo "APPROVING |"$synId"|"
+          az keyvault private-endpoint-connection approve --id $synId --description "Approved by Terraform"
+      EOT
+
+    environment = {
+      keyVaultName  = "${azurerm_key_vault.syn_kv.name}"
+      resourceGroup = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
+    }
+  }
+
+  depends_on = [
+    time_sleep.wait_50_seconds
+  ]
+}
+
+resource "null_resource" "azurecli_syn_add_exception_01" {
+
+  provisioner "local-exec" {
+
+    # https://docs.microsoft.com/en-us/azure/synapse-analytics/sql/develop-storage-files-storage-access-control?tabs=user-identity
+    command = "az storage account network-rule add --resource-group $resourceGroup --account-name $storageAccountName --tenant-id $tenantId --resource-id $synWorkspaceId"
+
+    environment = {
+      storageAccountName = "${azurerm_storage_account.syn_st.name}"
+      resourceGroup      = "${azurerm_resource_group.rg[local.synapse_rg_name].name}"
+      tenantId           = "${var.aad_login.tenant_id}"
+      synWorkspaceId     = "${azurerm_synapse_workspace.syn_ws.id}"
+    }
+  }
+
+  depends_on = [
+    time_sleep.wait_50_seconds
+  ]
+}
+
+resource "time_sleep" "wait_50_seconds" {
+
+  depends_on = [
+    azurerm_synapse_managed_private_endpoint.syn_ws_pe_managed_sa_dfs,
+    azurerm_synapse_managed_private_endpoint.syn_ws_pe_managed_kv
+  ]
+
+  create_duration = "50s"
+}
+variable "location" {
+  default = "West US 2"
+}
+
+variable "prefix" {
+  type    = string
+  default = "syn"
+}
+
+variable "environment_code" {
+  description = "Environment short code: nonprod | qa | prod"
+  type        = string
+  default = "nonprod"
+}
+
+resource "random_string" "postfix" {
+  length  = 6
+  special = false
+  upper   = false
+}
+
+variable "aad_login" {
+  description = "AAD login"
+  type = object({
+    name      = string
+    object_id = string
+    tenant_id = string
+  })
+  default = {
+    name      = "AzureAD Admin"
+    object_id = "00000000-0000-0000-0000-000000000000"
+    tenant_id = "00000000-0000-0000-0000-000000000000"
+  }
+}
+
+variable "synadmin_username" {
+  default = "sqladminuser"
+}
+
+variable "synadmin_password" {
+  default = "ThisIsNotVerySecure!"
+}
+
+variable "enable_syn_sqlpool" {
+  description = "Variable to enable or disable Synapse Dedicated SQL pool deployment"
+  default     = true
+}
+
+variable "enable_syn_sparkpool" {
+  description = "Variable to enable or disable Synapse Spark pool deployment"
+  default     = false
+}
+
+
+variable "resource_groups" {
+  description = "Map of resource group names to their properties"
+  type = map(object({
+    location = string
+    tags     = optional(map(string), {})
+  }))
+}
+
+variable "synapse_public_network_access_enabled" {
+  description = "Enable Synapse public network access during bootstrap."
+  type        = bool
+  default     = true
+}
+
+variable "allow_public_ip_firewall_rule" {
+  description = "Create a firewall rule that allows the current public IP to access Synapse when public access is enabled."
+  type        = bool
+  default     = true
+}

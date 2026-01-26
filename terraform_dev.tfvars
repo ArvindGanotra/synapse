@@ -4,10 +4,6 @@ prefix="syn-nonprod"
 # Deployment location
 location="West US 2"
 
-# Jumpbox login credentials
-jumphost_username="azureuser"
-jumphost_password="ThisIsNotVerySecure!"
-
 # Synapse SQL admin credentials
 synadmin_username = "sqladminuser"
 synadmin_password = "ThisIsNotVerySecure!"

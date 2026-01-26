@@ -9,13 +9,13 @@ resource "azurerm_storage_account" "syn_st" {
   account_kind             = "StorageV2"
   is_hns_enabled           = "true"
 }
-
+/*
 resource "azurerm_role_assignment" "syn_st_role_admin_sbdc" {
   scope                = azurerm_storage_account.syn_st.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
 }
-
+*/
 resource "azurerm_role_assignment" "syn_st_role_si_sbdc" {
   scope                = azurerm_storage_account.syn_st.id
   role_definition_name = "Storage Blob Data Contributor"
