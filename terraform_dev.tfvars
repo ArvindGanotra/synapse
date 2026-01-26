@@ -2,7 +2,7 @@
 prefix="syn-nonprod"
 
 # Deployment location
-location="West US 2"
+location="usgovarizona"
 
 # Synapse SQL admin credentials
 synadmin_username = "sqladminuser"
